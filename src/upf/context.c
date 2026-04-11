@@ -96,6 +96,9 @@ void upf_context_final(void)
     free_upf_route_trie_node(self.ipv4_framed_routes);
     free_upf_route_trie_node(self.ipv6_framed_routes);
 
+    if (self.uds_rx_path) ogs_free(self.uds_rx_path);
+    if (self.uds_tx_path) ogs_free(self.uds_tx_path);
+
     ogs_pool_final(&upf_sess_pool);
     ogs_pool_final(&upf_n4_seid_pool);
 
@@ -159,6 +162,22 @@ int upf_context_parse_config(void)
                     /* handle config in pfcp library */
                 } else if (!strcmp(upf_key, "metrics")) {
                     /* handle config in metrics library */
+                } else if (!strcmp(upf_key, "uds")) {
+                    ogs_yaml_iter_t uds_iter;
+                    ogs_yaml_iter_recurse(&upf_iter, &uds_iter);
+                    while (ogs_yaml_iter_next(&uds_iter)) {
+                        const char *uds_key = ogs_yaml_iter_key(&uds_iter);
+                        ogs_assert(uds_key);
+                        if (!strcmp(uds_key, "rx")) {
+                            const char *v = ogs_yaml_iter_value(&uds_iter);
+                            if (v) self.uds_rx_path = ogs_strdup(v);
+                        } else if (!strcmp(uds_key, "tx")) {
+                            const char *v = ogs_yaml_iter_value(&uds_iter);
+                            if (v) self.uds_tx_path = ogs_strdup(v);
+                        } else {
+                            ogs_warn("unknown key `%s` in upf.uds", uds_key);
+                        }
+                    }
                 } else
                     ogs_warn("unknown key `%s`", upf_key);
             }

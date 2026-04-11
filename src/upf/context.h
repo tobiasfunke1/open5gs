@@ -59,6 +59,10 @@ typedef struct upf_context_s {
     /* IPv6 framed routes trie */
     struct upf_route_trie_node *ipv6_framed_routes;
 
+    /* UDS Socket Paths */
+    char *uds_rx_path;
+    char *uds_tx_path;
+
     ogs_list_t sess_list;
 } upf_context_t;
 

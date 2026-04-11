@@ -66,9 +66,6 @@ struct upf_uds_hdr {
     uint8_t  ip_addr[16];
 };
 
-#define UDS_RX_PATH "/tmp/upf_to_ue.sock"
-#define UDS_TX_PATH "/tmp/upf_from_ue.sock"
-
 static ogs_socket_t uds_fd = INVALID_SOCKET;
 static ogs_poll_t *uds_poll = NULL;
 static struct sockaddr_un tx_app_addr;
@@ -972,6 +969,9 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                     memcpy(uds_hdr.ip_addr, sess->ipv4->addr, 4);
                 } else if (ip_h->ip_v == 6 && sess->ipv6) {
                     memcpy(uds_hdr.ip_addr, sess->ipv6->addr, 16);
+                } else {
+                    ogs_error("[UDS-MIRROR] Cannot determine UE IP address for UDS mirroring");
+                    goto cleanup;
                 }
 
                 struct iovec iov[2];
@@ -1138,31 +1138,36 @@ int upf_gtp_open(void)
 
 #if USE_UDS
     /* --- INIT UDS SERVER --- */
-    //Initialize the static destination address once
-    memset(&tx_app_addr, 0, sizeof(tx_app_addr));
-    tx_app_addr.sun_family = AF_UNIX;
-    strncpy(tx_app_addr.sun_path, UDS_TX_PATH, sizeof(tx_app_addr.sun_path)-1);
+    if (upf_self()->uds_rx_path && upf_self()->uds_tx_path) {
+        //Initialize the static destination address once
+        memset(&tx_app_addr, 0, sizeof(tx_app_addr));
+        tx_app_addr.sun_family = AF_UNIX;
+        strncpy(tx_app_addr.sun_path, upf_self()->uds_tx_path, sizeof(tx_app_addr.sun_path)-1);
 
-    uds_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (uds_fd != INVALID_SOCKET) {
-        ogs_nonblocking(uds_fd);
-        struct sockaddr_un sun;
-        memset(&sun, 0, sizeof(sun));
-        sun.sun_family = AF_UNIX;
-        strncpy(sun.sun_path, UDS_RX_PATH, sizeof(sun.sun_path)-1);
+        uds_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (uds_fd != INVALID_SOCKET) {
+            ogs_nonblocking(uds_fd);
+            struct sockaddr_un sun;
+            memset(&sun, 0, sizeof(sun));
+            sun.sun_family = AF_UNIX;
+            strncpy(sun.sun_path, upf_self()->uds_rx_path, sizeof(sun.sun_path)-1);
 
-        unlink(UDS_RX_PATH); /* Clean up orphaned socket */
-        if (bind(uds_fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
-            chmod(UDS_RX_PATH, 0666); /* Allow external app to connect */
-            uds_poll = ogs_pollset_add(ogs_app()->pollset, OGS_POLLIN, uds_fd, _uds_recv_cb, NULL);
-            ogs_assert(uds_poll);
-            ogs_info("UDS Listening on %s (RX)", UDS_RX_PATH);
-            ogs_info("UDS Mirroring to %s (TX)", UDS_TX_PATH);
-        } else {
-            ogs_error("UDS bind() failed: %s", strerror(errno));
-            close(uds_fd);
-            uds_fd = INVALID_SOCKET;
+            unlink(upf_self()->uds_rx_path); /* Clean up orphaned socket */
+            if (bind(uds_fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+                chmod(upf_self()->uds_rx_path, 0666); /* Allow external app to connect */
+                uds_poll = ogs_pollset_add(ogs_app()->pollset, OGS_POLLIN, uds_fd, _uds_recv_cb, NULL);
+                ogs_assert(uds_poll);
+                ogs_info("UDS Listening on %s (RX)", upf_self()->uds_rx_path);
+                ogs_info("UDS Mirroring to %s (TX)", upf_self()->uds_tx_path);
+            } else {
+                ogs_error("UDS bind() failed: %s", strerror(errno));
+                close(uds_fd);
+                uds_fd = INVALID_SOCKET;
+            }
         }
+    } else {
+        ogs_error("UDS paths not configured");
+        return OGS_ERROR;
     }
 #endif
 
@@ -1243,9 +1248,12 @@ void upf_gtp_close(void)
     }
     if (uds_fd != INVALID_SOCKET) {
         close(uds_fd);
-        unlink(UDS_RX_PATH);
+        if (upf_self()->uds_rx_path) {
+            unlink(upf_self()->uds_rx_path);
+        }
         uds_fd = INVALID_SOCKET;
-        ogs_info("[UDS] Server closed and %s unlinked", UDS_RX_PATH);
+        ogs_info("[UDS] Server closed and %s unlinked",
+                 upf_self()->uds_rx_path ? upf_self()->uds_rx_path : "socket");
     }
 #endif
 }
