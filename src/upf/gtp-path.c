@@ -323,6 +323,9 @@ static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
         sess = upf_sess_find_by_ipv4(ipv4);
     } else if (ip_version == 6) {
         sess = upf_sess_find_by_ipv6((uint32_t *)ip_addr);
+    } else {
+        ogs_warn("[UDS-RECV] [DROP] Invalid IP version [%d] in header", ip_version);
+        goto cleanup;
     }
 
     if (!sess) {
