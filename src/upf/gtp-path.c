@@ -961,6 +961,12 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 #if USE_UDS
             /* --- MIRROR TO UDS --- */
             if (uds_fd != INVALID_SOCKET) {
+                if ((ip_h->ip_v == 4 && pkbuf->len < 20) ||
+                    (ip_h->ip_v == 6 && pkbuf->len < 40)) {
+                    ogs_debug("[UDS-MIRROR] Skipping mirror: payload too small for IP header");
+                    goto cleanup;
+                }
+
                 struct upf_uds_hdr uds_hdr;
                 memset(&uds_hdr, 0, sizeof(uds_hdr));
 
@@ -1139,6 +1145,12 @@ int upf_gtp_open(void)
 #if USE_UDS
     /* --- INIT UDS SERVER --- */
     if (upf_self()->uds_rx_path && upf_self()->uds_tx_path) {
+        if (strlen(upf_self()->uds_rx_path) >= sizeof(tx_app_addr.sun_path) ||
+            strlen(upf_self()->uds_tx_path) >= sizeof(tx_app_addr.sun_path)) {
+            ogs_error("UDS socket paths exceed max UNIX socket path length (107 bytes)");
+            return OGS_ERROR;
+        }
+
         //Initialize the static destination address once
         memset(&tx_app_addr, 0, sizeof(tx_app_addr));
         tx_app_addr.sun_family = AF_UNIX;
