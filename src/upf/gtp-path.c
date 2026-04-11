@@ -19,6 +19,8 @@
 
 #include "context.h"
 
+#define USE_UDS 1
+
 #if HAVE_NETINET_IP_H
 #include <netinet/ip.h>
 #endif
@@ -53,12 +55,11 @@
 #include "pfcp-path.h"
 #include "rule-match.h"
 
-// UDS imports
+#if USE_UDS
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* --- UDS Protocol and State --- */
 struct upf_uds_hdr {
     uint8_t  ip_version;   /* 4 or 6 */
     uint8_t  reserved[3];
@@ -71,7 +72,7 @@ struct upf_uds_hdr {
 static ogs_socket_t uds_fd = INVALID_SOCKET;
 static ogs_poll_t *uds_poll = NULL;
 static struct sockaddr_un tx_app_addr;
-/* ------------------------------ */
+#endif
 
 #define UPF_GTP_HANDLED     1
 
@@ -136,6 +137,10 @@ static void _gtpv1_tun_recv_common_cb(
         ogs_warn("ogs_tun_read() failed");
         return;
     }
+
+#if USE_UDS
+    goto cleanup;
+#endif
 
     if (has_eth) {
         ogs_pkbuf_t *replybuf = NULL;
@@ -272,6 +277,7 @@ cleanup:
     ogs_pkbuf_free(recvbuf);
 }
 
+#if USE_UDS
 static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
 {
     ogs_pkbuf_t *recvbuf = NULL;
@@ -371,6 +377,8 @@ static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
 cleanup:
     ogs_pkbuf_free(recvbuf);
 }
+#endif
+
 
 static void _gtpv1_tun_recv_cb(short when, ogs_socket_t fd, void *data)
 {
@@ -953,6 +961,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 memcpy(pkbuf->data, dev->mac_addr, ETHER_ADDR_LEN);
             }
 
+#if USE_UDS
             /* --- MIRROR TO UDS --- */
             if (uds_fd != INVALID_SOCKET) {
                 struct upf_uds_hdr uds_hdr;
@@ -990,10 +999,11 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                     }
                 }
             }
-            /* --------------------- */
+#else
 
             if (ogs_tun_write(dev->fd, pkbuf) != OGS_OK)
                 ogs_warn("ogs_tun_write() failed");
+#endif
 
         } else {
 
@@ -1126,6 +1136,7 @@ int upf_gtp_open(void)
 
     OGS_SETUP_GTPU_SERVER;
 
+#if USE_UDS
     /* --- INIT UDS SERVER --- */
     //Initialize the static destination address once
     memset(&tx_app_addr, 0, sizeof(tx_app_addr));
@@ -1153,7 +1164,7 @@ int upf_gtp_open(void)
             uds_fd = INVALID_SOCKET;
         }
     }
-    /* ----------------------- */
+#endif
 
     /* NOTE : tun device can be created via following command.
      *
@@ -1224,6 +1235,7 @@ void upf_gtp_close(void)
         ogs_closesocket(dev->fd);
     }
 
+#if USE_UDS
     /* --- CLEANUP UDS SERVER --- */
     if (uds_poll) {
         ogs_pollset_remove(uds_poll);
@@ -1235,7 +1247,7 @@ void upf_gtp_close(void)
         uds_fd = INVALID_SOCKET;
         ogs_info("[UDS] Server closed and %s unlinked", UDS_RX_PATH);
     }
-    /* -------------------------- */
+#endif
 }
 
 static void upf_gtp_handle_multicast(ogs_pkbuf_t *recvbuf)
