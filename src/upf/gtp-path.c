@@ -65,11 +65,12 @@ struct upf_uds_hdr {
     uint8_t  ip_addr[16];
 };
 
-#define UPF_UDS_PATH "/tmp/upf.sock"
+#define UDS_RX_PATH "/tmp/upf_to_ue.sock"
+#define UDS_TX_PATH "/tmp/upf_from_ue.sock"
+
 static ogs_socket_t uds_fd = INVALID_SOCKET;
 static ogs_poll_t *uds_poll = NULL;
-static struct sockaddr_un external_app_addr;
-static bool external_app_addr_set = false;
+static struct sockaddr_un tx_app_addr;
 /* ------------------------------ */
 
 #define UPF_GTP_HANDLED     1
@@ -298,16 +299,6 @@ static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
     ogs_pkbuf_trim(recvbuf, size);
 
     ogs_trace("[UDS-RECV] Received %zd bytes from external app", size);
-
-    /* 2. Save the external app's address so we can reply/mirror to it later */
-    if (fromlen > 0 && from.sun_family == AF_UNIX) {
-        /* Log if this is a new connection or the app path changed */
-        if (!external_app_addr_set || strncmp(external_app_addr.sun_path, from.sun_path, sizeof(from.sun_path)) != 0) {
-            ogs_info("[UDS] External app bound to: %s", from.sun_path);
-        }
-        memcpy(&external_app_addr, &from, sizeof(from));
-        external_app_addr_set = true;
-    }
 
     if (recvbuf->len < sizeof(struct upf_uds_hdr)) {
         ogs_warn("[UDS-RECV] [DROP] Packet too short to contain header (%d bytes)", recvbuf->len);
@@ -960,7 +951,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
             }
 
             /* --- MIRROR TO UDS --- */
-            if (external_app_addr_set && uds_fd != INVALID_SOCKET) {
+            if (uds_fd != INVALID_SOCKET) {
                 struct upf_uds_hdr uds_hdr;
                 memset(&uds_hdr, 0, sizeof(uds_hdr));
 
@@ -979,19 +970,19 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
                 struct msghdr msg;
                 memset(&msg, 0, sizeof(msg));
-                msg.msg_name = &external_app_addr;
-                msg.msg_namelen = sizeof(external_app_addr);
+                msg.msg_name = &tx_app_addr;
+                msg.msg_namelen = sizeof(tx_app_addr);
                 msg.msg_iov = iov;
                 msg.msg_iovlen = 2;
 
                 ogs_trace("[UDS-MIRROR] Sending IPv%d packet (%d bytes) to %s",
-                          ip_h->ip_v, pkbuf->len, external_app_addr.sun_path);
+                          ip_h->ip_v, pkbuf->len, tx_app_addr.sun_path);
 
                 /* Fire and forget. If external app isn't reading, it drops naturally */
                 ssize_t sent = sendmsg(uds_fd, &msg, MSG_DONTWAIT);
                 if (sent < 0) {
-                    /* Only log if it's a real error, not just a full buffer */
-                    if (errno != EAGAIN && errno != ECONNREFUSED) {
+                    /* Only log if it's a real error, not just a full buffer or missing socket */
+                    if (errno != EAGAIN && errno != ECONNREFUSED && errno != ENOENT) {
                         ogs_debug("[UDS-MIRROR] sendmsg failed: %s (app might be down)", strerror(errno));
                     }
                 }
@@ -1133,20 +1124,26 @@ int upf_gtp_open(void)
     OGS_SETUP_GTPU_SERVER;
 
     /* --- INIT UDS SERVER --- */
+    //Initialize the static destination address once
+    memset(&tx_app_addr, 0, sizeof(tx_app_addr));
+    tx_app_addr.sun_family = AF_UNIX;
+    strncpy(tx_app_addr.sun_path, UDS_TX_PATH, sizeof(tx_app_addr.sun_path)-1);
+
     uds_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (uds_fd != INVALID_SOCKET) {
         ogs_nonblocking(uds_fd);
         struct sockaddr_un sun;
         memset(&sun, 0, sizeof(sun));
         sun.sun_family = AF_UNIX;
-        strncpy(sun.sun_path, UPF_UDS_PATH, sizeof(sun.sun_path)-1);
+        strncpy(sun.sun_path, UDS_RX_PATH, sizeof(sun.sun_path)-1);
 
-        unlink(UPF_UDS_PATH); /* Clean up orphaned socket */
+        unlink(UDS_RX_PATH); /* Clean up orphaned socket */
         if (bind(uds_fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
-            chmod(UPF_UDS_PATH, 0666); /* Allow external app to connect */
+            chmod(UDS_RX_PATH, 0666); /* Allow external app to connect */
             uds_poll = ogs_pollset_add(ogs_app()->pollset, OGS_POLLIN, uds_fd, _uds_recv_cb, NULL);
             ogs_assert(uds_poll);
-            ogs_info("UDS Listening on %s", UPF_UDS_PATH);
+            ogs_info("UDS Listening on %s (RX)", UDS_RX_PATH);
+            ogs_info("UDS Mirroring to %s (TX)", UDS_TX_PATH);
         } else {
             ogs_error("UDS bind() failed: %s", strerror(errno));
             close(uds_fd);
@@ -1231,9 +1228,9 @@ void upf_gtp_close(void)
     }
     if (uds_fd != INVALID_SOCKET) {
         close(uds_fd);
-        unlink(UPF_UDS_PATH);
+        unlink(UDS_RX_PATH);
         uds_fd = INVALID_SOCKET;
-        ogs_info("[UDS] Server closed and %s unlinked", UPF_UDS_PATH);
+        ogs_info("[UDS] Server closed and %s unlinked", UDS_RX_PATH);
     }
     /* -------------------------- */
 }
