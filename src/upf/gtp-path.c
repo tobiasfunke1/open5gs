@@ -79,6 +79,7 @@ static ogs_pkbuf_pool_t *packet_pool = NULL;
 
 static void upf_gtp_handle_multicast(ogs_pkbuf_t *recvbuf);
 
+#if !USE_UDS
 static int check_framed_routes(upf_sess_t *sess, int family, uint32_t *addr)
 {
     int i = 0;
@@ -108,6 +109,7 @@ static int check_framed_routes(upf_sess_t *sess, int family, uint32_t *addr)
     }
     return false;
 }
+#endif
 
 static uint16_t _get_eth_type(uint8_t *data, uint len) {
     if (len > ETHER_HDR_LEN) {
@@ -500,7 +502,9 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
     } else if (header_desc.type == OGS_GTPU_MSGTYPE_GPDU) {
         uint16_t eth_type = 0;
         struct ip *ip_h = NULL;
+#if !USE_UDS
         uint32_t *src_addr = NULL;
+#endif
         ogs_pfcp_object_t *pfcp_object = NULL;
         ogs_pfcp_sess_t *pfcp_sess = NULL;
         ogs_pfcp_pdr_t *pdr = NULL;
@@ -723,8 +727,9 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                  * as the V-UPF does not have the necessary IP address
                  * information to perform the verification.
                  */
-
-            } else if (ip_h->ip_v == 4 && sess->ipv4) {
+            }
+            else if (ip_h->ip_v == 4 && sess->ipv4) {
+#if !USE_UDS
                 src_addr = (void *)&ip_h->ip_src.s_addr;
                 ogs_assert(src_addr);
 
@@ -741,11 +746,12 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
                     goto cleanup;
                 }
-
+#endif
                 subnet = sess->ipv4->subnet;
                 eth_type = ETHERTYPE_IP;
 
             } else if (ip_h->ip_v == 6 && sess->ipv6) {
+#if !USE_UDS
                 struct ip6_hdr *ip6_h = (struct ip6_hdr *)pkbuf->data;
                 ogs_assert(ip6_h);
                 src_addr = (void *)ip6_h->ip6_src.s6_addr;
@@ -811,7 +817,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
                     goto cleanup;
                 }
-
+#endif
                 subnet = sess->ipv6->subnet;
                 eth_type = ETHERTYPE_IPV6;
 
@@ -961,20 +967,27 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 #if USE_UDS
             /* --- MIRROR TO UDS --- */
             if (uds_fd != INVALID_SOCKET) {
-                if ((ip_h->ip_v == 4 && pkbuf->len < 20) ||
+                /*if ((ip_h->ip_v == 4 && pkbuf->len < 20) ||
                     (ip_h->ip_v == 6 && pkbuf->len < 40)) {
                     ogs_debug("[UDS-MIRROR] Skipping mirror: payload too small for IP header");
                     goto cleanup;
-                }
+                }*/
 
-                struct upf_uds_hdr uds_hdr;
-                memset(&uds_hdr, 0, sizeof(uds_hdr));
+                struct upf_uds_hdr uds_hdr = {0};
 
-                uds_hdr.ip_version = ip_h->ip_v;
+                /* uds_hdr.ip_version = ip_h->ip_v;
                 if (ip_h->ip_v == 4 && sess->ipv4) {
                     memcpy(uds_hdr.ip_addr, sess->ipv4->addr, 4);
                 } else if (ip_h->ip_v == 6 && sess->ipv6) {
                     memcpy(uds_hdr.ip_addr, sess->ipv6->addr, 16);
+                } else {
+                    ogs_error("[UDS-MIRROR] Cannot determine UE IP address for UDS mirroring");
+                    goto cleanup;
+                }
+                */
+                if (sess->ipv4) {
+                    uds_hdr.ip_version = 4;
+                    memcpy(uds_hdr.ip_addr, sess->ipv4->addr, 4);
                 } else {
                     ogs_error("[UDS-MIRROR] Cannot determine UE IP address for UDS mirroring");
                     goto cleanup;
@@ -986,8 +999,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 iov[1].iov_base = pkbuf->data;      /* Send raw packet second */
                 iov[1].iov_len = pkbuf->len;
 
-                struct msghdr msg;
-                memset(&msg, 0, sizeof(msg));
+                struct msghdr msg = {0};
                 msg.msg_name = &tx_app_addr;
                 msg.msg_namelen = sizeof(tx_app_addr);
                 msg.msg_iov = iov;
