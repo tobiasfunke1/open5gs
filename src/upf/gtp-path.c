@@ -19,8 +19,6 @@
 
 #include "context.h"
 
-#define USE_UDS 1
-
 #if HAVE_NETINET_IP_H
 #include <netinet/ip.h>
 #endif
@@ -55,7 +53,6 @@
 #include "pfcp-path.h"
 #include "rule-match.h"
 
-#if USE_UDS
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -65,11 +62,11 @@ struct upf_uds_hdr {
     uint8_t  reserved[3];
     uint8_t  ip_addr[16];
 };
+OGS_STATIC_ASSERT(sizeof(struct upf_uds_hdr) == 20);
 
 static ogs_socket_t uds_fd = INVALID_SOCKET;
 static ogs_poll_t *uds_poll = NULL;
 static struct sockaddr_un tx_app_addr;
-#endif
 
 #define UPF_GTP_HANDLED     1
 
@@ -79,7 +76,6 @@ static ogs_pkbuf_pool_t *packet_pool = NULL;
 
 static void upf_gtp_handle_multicast(ogs_pkbuf_t *recvbuf);
 
-#if !USE_UDS
 static int check_framed_routes(upf_sess_t *sess, int family, uint32_t *addr)
 {
     int i = 0;
@@ -109,7 +105,6 @@ static int check_framed_routes(upf_sess_t *sess, int family, uint32_t *addr)
     }
     return false;
 }
-#endif
 
 static uint16_t _get_eth_type(uint8_t *data, uint len) {
     if (len > ETHER_HDR_LEN) {
@@ -119,27 +114,91 @@ static uint16_t _get_eth_type(uint8_t *data, uint len) {
     return 0;
 }
 
-static void _gtpv1_tun_recv_common_cb(
-        short when, ogs_socket_t fd, bool has_eth, void *data)
+/*
+ * Dispatch one raw IP packet through the session's normal downlink PDR/FAR
+ * path.  On success ogs_pfcp_up_handle_pdr() owns the packet buffer.
+ */
+static bool _send_downlink_packet(upf_sess_t *sess, ogs_pkbuf_t *recvbuf)
 {
-    ogs_pkbuf_t *recvbuf = NULL;
-
-    upf_sess_t *sess = NULL;
     ogs_pfcp_pdr_t *pdr = NULL;
     ogs_pfcp_pdr_t *fallback_pdr = NULL;
     ogs_pfcp_far_t *far = NULL;
     ogs_pfcp_user_plane_report_t report;
     int i;
 
+    ogs_assert(sess);
+    ogs_assert(recvbuf);
+
+    ogs_list_for_each(&sess->pfcp.pdr_list, pdr) {
+        far = pdr->far;
+        ogs_assert(far);
+
+        if (pdr->src_if != OGS_PFCP_INTERFACE_CORE)
+            continue;
+
+        fallback_pdr = pdr;
+
+        if (far->dst_if != OGS_PFCP_INTERFACE_ACCESS)
+            continue;
+
+        if (far->outer_header_creation.ip4 == 0 &&
+            far->outer_header_creation.ip6 == 0 &&
+            far->outer_header_creation.udp4 == 0 &&
+            far->outer_header_creation.udp6 == 0 &&
+            far->outer_header_creation.gtpu4 == 0 &&
+            far->outer_header_creation.gtpu6 == 0)
+            continue;
+
+        if (ogs_list_first(&pdr->rule_list) &&
+            ogs_pfcp_pdr_rule_find_by_packet(pdr, recvbuf) == NULL)
+            continue;
+
+        break;
+    }
+
+    if (!pdr)
+        pdr = fallback_pdr;
+
+    if (!pdr) {
+        if (ogs_global_conf()->parameter.multicast)
+            upf_gtp_handle_multicast(recvbuf);
+        return false;
+    }
+
+    for (i = 0; i < pdr->num_of_urr; i++)
+        upf_sess_urr_acc_add(sess, pdr->urr[i], recvbuf->len, false);
+
+    ogs_assert(true == ogs_pfcp_up_handle_pdr(
+                pdr, OGS_GTPU_MSGTYPE_GPDU, 0, NULL, recvbuf, &report));
+
+    if (report.type.downlink_data_report) {
+        ogs_assert(pdr->sess);
+        sess = UPF_SESS(pdr->sess);
+        ogs_assert(sess);
+
+        report.downlink_data.pdr_id = pdr->id;
+        if (pdr->qer && pdr->qer->qfi)
+            report.downlink_data.qfi = pdr->qer->qfi;
+
+        ogs_assert(OGS_OK ==
+            upf_pfcp_send_session_report_request(sess, &report));
+    }
+
+    return true;
+}
+
+static void _gtpv1_tun_recv_common_cb(
+        short when, ogs_socket_t fd, bool has_eth, void *data)
+{
+    ogs_pkbuf_t *recvbuf = NULL;
+
+    upf_sess_t *sess = NULL;
+
     recvbuf = ogs_tun_read(fd, packet_pool);
     if (!recvbuf) {
         ogs_warn("ogs_tun_read() failed");
         return;
     }
-
-#if USE_UDS
-    goto cleanup;
-#endif
 
     if (has_eth) {
         ogs_pkbuf_t *replybuf = NULL;
@@ -191,92 +250,13 @@ static void _gtpv1_tun_recv_common_cb(
     if (!sess)
         goto cleanup;
 
-    ogs_list_for_each(&sess->pfcp.pdr_list, pdr) {
-        far = pdr->far;
-        ogs_assert(far);
-
-        /* Check if PDR is Downlink */
-        if (pdr->src_if != OGS_PFCP_INTERFACE_CORE)
-            continue;
-
-        /* Save the Fallback PDR : Lowest precedence downlink PDR */
-        fallback_pdr = pdr;
-
-        /* Check if FAR is Downlink */
-        if (far->dst_if != OGS_PFCP_INTERFACE_ACCESS)
-            continue;
-
-        /* Check if Outer header creation */
-        if (far->outer_header_creation.ip4 == 0 &&
-            far->outer_header_creation.ip6 == 0 &&
-            far->outer_header_creation.udp4 == 0 &&
-            far->outer_header_creation.udp6 == 0 &&
-            far->outer_header_creation.gtpu4 == 0 &&
-            far->outer_header_creation.gtpu6 == 0)
-            continue;
-
-        /* Check if Rule List in PDR */
-        if (ogs_list_first(&pdr->rule_list) &&
-            ogs_pfcp_pdr_rule_find_by_packet(pdr, recvbuf) == NULL)
-            continue;
-
-        break;
-    }
-
-    if (!pdr)
-        pdr = fallback_pdr;
-
-    if (!pdr) {
-        if (ogs_global_conf()->parameter.multicast) {
-            upf_gtp_handle_multicast(recvbuf);
-        }
-        goto cleanup;
-    }
-
-    /* Increment total & dl octets + pkts */
-    for (i = 0; i < pdr->num_of_urr; i++)
-        upf_sess_urr_acc_add(sess, pdr->urr[i], recvbuf->len, false);
-
-    ogs_assert(true == ogs_pfcp_up_handle_pdr(
-                pdr, OGS_GTPU_MSGTYPE_GPDU, 0, NULL, recvbuf, &report));
-
-    /*
-     * Issue #2210, Discussion #2208, #2209
-     *
-     * Metrics reduce data plane performance.
-     * It should not be used on the UPF/SGW-U data plane
-     * until this issue is resolved.
-     */
-#if 0
-    upf_metrics_inst_global_inc(UPF_METR_GLOB_CTR_GTP_OUTDATAPKTN3UPF);
-    upf_metrics_inst_by_qfi_add(pdr->qer->qfi,
-        UPF_METR_CTR_GTP_OUTDATAVOLUMEQOSLEVELN3UPF, recvbuf->len);
-#endif
-
-    if (report.type.downlink_data_report) {
-        ogs_assert(pdr->sess);
-        sess = UPF_SESS(pdr->sess);
-        ogs_assert(sess);
-
-        report.downlink_data.pdr_id = pdr->id;
-        if (pdr->qer && pdr->qer->qfi)
-            report.downlink_data.qfi = pdr->qer->qfi; /* for 5GC */
-
-        ogs_assert(OGS_OK ==
-            upf_pfcp_send_session_report_request(sess, &report));
-    }
-
-    /*
-     * The ogs_pfcp_up_handle_pdr() function
-     * buffers or frees the Packet Buffer(pkbuf) memory.
-     */
-    return;
+    if (_send_downlink_packet(sess, recvbuf))
+        return;
 
 cleanup:
     ogs_pkbuf_free(recvbuf);
 }
 
-#if USE_UDS
 static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
 {
     ogs_pkbuf_t *recvbuf = NULL;
@@ -285,10 +265,9 @@ static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
     ssize_t size;
 
     upf_sess_t *sess = NULL;
-    ogs_pfcp_pdr_t *pdr = NULL, *fallback_pdr = NULL;
-    ogs_pfcp_far_t *far = NULL;
-    ogs_pfcp_user_plane_report_t report;
-    int i;
+    struct upf_uds_hdr hdr;
+    uint8_t ip_version;
+    uint8_t packet_version;
 
     recvbuf = ogs_pkbuf_alloc(packet_pool, OGS_MAX_PKT_LEN);
     ogs_assert(recvbuf);
@@ -305,32 +284,48 @@ static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
 
     ogs_trace("[UDS-RECV] Received %zd bytes from external app", size);
 
-    if (recvbuf->len < sizeof(struct upf_uds_hdr)) {
-        ogs_warn("[UDS-RECV] [DROP] Packet too short to contain header (%d bytes)", recvbuf->len);
+    if (recvbuf->len <= sizeof(struct upf_uds_hdr)) {
+        ogs_warn("[UDS-RECV] [DROP] Datagram too short (%d bytes)",
+                recvbuf->len);
         goto cleanup;
     }
 
-    /* 3. Parse the custom header */
-    struct upf_uds_hdr *hdr = (struct upf_uds_hdr *)recvbuf->data;
-    uint8_t ip_version = hdr->ip_version;
-    uint8_t ip_addr[16];
-    memcpy(ip_addr, hdr->ip_addr, 16);
+    memcpy(&hdr, recvbuf->data, sizeof(hdr));
+    ip_version = hdr.ip_version;
 
-    ogs_trace("[UDS-RECV] Parsed header: injecting IPv%d packet", ip_version);
+    if (hdr.reserved[0] || hdr.reserved[1] || hdr.reserved[2]) {
+        ogs_warn("[UDS-RECV] [DROP] Reserved envelope bytes must be zero");
+        goto cleanup;
+    }
 
-    /* Strip the 20-byte header so the rest of Open5GS sees a raw IP packet */
     ogs_pkbuf_pull(recvbuf, sizeof(struct upf_uds_hdr));
+    packet_version = recvbuf->data[0] >> 4;
 
-    /* 4. Find the UE session */
+    if (ip_version != 4 && ip_version != 6) {
+        ogs_warn("[UDS-RECV] [DROP] Invalid envelope IP version [%d]",
+                ip_version);
+        goto cleanup;
+    }
+    if (packet_version != ip_version) {
+        ogs_warn("[UDS-RECV] [DROP] Envelope IPv%d does not match packet IPv%d",
+                ip_version, packet_version);
+        goto cleanup;
+    }
+    if ((ip_version == 4 && recvbuf->len < sizeof(struct ip)) ||
+        (ip_version == 6 && recvbuf->len < sizeof(struct ip6_hdr))) {
+        ogs_warn("[UDS-RECV] [DROP] Truncated IPv%d packet (%d bytes)",
+                ip_version, recvbuf->len);
+        goto cleanup;
+    }
+
     if (ip_version == 4) {
         uint32_t ipv4;
-        memcpy(&ipv4, ip_addr, 4);
+        memcpy(&ipv4, hdr.ip_addr, 4);
         sess = upf_sess_find_by_ipv4(ipv4);
-    } else if (ip_version == 6) {
-        sess = upf_sess_find_by_ipv6((uint32_t *)ip_addr);
     } else {
-        ogs_warn("[UDS-RECV] [DROP] Invalid IP version [%d] in header", ip_version);
-        goto cleanup;
+        uint32_t ipv6[4];
+        memcpy(ipv6, hdr.ip_addr, sizeof(ipv6));
+        sess = upf_sess_find_by_ipv6(ipv6);
     }
 
     if (!sess) {
@@ -338,45 +333,59 @@ static void _uds_recv_cb(short when, ogs_socket_t fd, void *data)
         goto cleanup;
     }
 
-    /* 5. Process exactly like TUN Downlink */
-    ogs_list_for_each(&sess->pfcp.pdr_list, pdr) {
-        far = pdr->far;
-        ogs_assert(far);
-        if (pdr->src_if != OGS_PFCP_INTERFACE_CORE) continue;
-        fallback_pdr = pdr;
-        if (far->dst_if != OGS_PFCP_INTERFACE_ACCESS) continue;
-        if (far->outer_header_creation.gtpu4 == 0 && far->outer_header_creation.gtpu6 == 0) continue;
-        if (ogs_list_first(&pdr->rule_list) && ogs_pfcp_pdr_rule_find_by_packet(pdr, recvbuf) == NULL) continue;
-        break;
-    }
-
-    if (!pdr) pdr = fallback_pdr;
-    if (!pdr) {
-        ogs_warn("[UDS-RECV] [DROP] No valid PDR found for session");
-        goto cleanup;
-    }
-
-    ogs_trace("[UDS-RECV] Matched PDR. Injecting %d bytes into GTP tunnel", recvbuf->len);
-
-    for (i = 0; i < pdr->num_of_urr; i++)
-        upf_sess_urr_acc_add(sess, pdr->urr[i], recvbuf->len, false);
-
-    ogs_assert(true == ogs_pfcp_up_handle_pdr(pdr, OGS_GTPU_MSGTYPE_GPDU, 0, NULL, recvbuf, &report));
-
-    if (report.type.downlink_data_report) {
-        ogs_assert(pdr->sess);
-        sess = UPF_SESS(pdr->sess);
-        ogs_assert(sess);
-        report.downlink_data.pdr_id = pdr->id;
-        if (pdr->qer && pdr->qer->qfi) report.downlink_data.qfi = pdr->qer->qfi;
-        ogs_assert(OGS_OK == upf_pfcp_send_session_report_request(sess, &report));
-    }
-    return; /* ogs_pfcp_up_handle_pdr handles freeing the buffer on success */
+    if (_send_downlink_packet(sess, recvbuf))
+        return;
 
 cleanup:
     ogs_pkbuf_free(recvbuf);
 }
-#endif
+
+static void _uds_mirror_uplink(upf_sess_t *sess, ogs_pkbuf_t *pkbuf)
+{
+    struct upf_uds_hdr hdr = {0};
+    struct iovec iov[2];
+    struct msghdr msg = {0};
+    uint8_t packet_version;
+    ssize_t sent;
+
+    if (!upf_self()->uds_enabled || uds_fd == INVALID_SOCKET)
+        return;
+
+    ogs_assert(sess);
+    ogs_assert(pkbuf);
+
+    if (pkbuf->len < 1)
+        return;
+
+    packet_version = pkbuf->data[0] >> 4;
+    if (packet_version == 4 && sess->ipv4) {
+        hdr.ip_version = 4;
+        memcpy(hdr.ip_addr, sess->ipv4->addr, 4);
+    } else if (packet_version == 6 && sess->ipv6) {
+        hdr.ip_version = 6;
+        memcpy(hdr.ip_addr, sess->ipv6->addr, 16);
+    } else {
+        ogs_warn("[UDS-MIRROR] No IPv%d address for UE session",
+                packet_version);
+        return;
+    }
+
+    iov[0].iov_base = &hdr;
+    iov[0].iov_len = sizeof(hdr);
+    iov[1].iov_base = pkbuf->data;
+    iov[1].iov_len = pkbuf->len;
+
+    msg.msg_name = &tx_app_addr;
+    msg.msg_namelen = sizeof(tx_app_addr);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
+
+    sent = sendmsg(uds_fd, &msg, MSG_DONTWAIT);
+    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+        errno != ECONNREFUSED && errno != ENOENT) {
+        ogs_warn("[UDS-MIRROR] sendmsg() failed: %s", strerror(errno));
+    }
+}
 
 
 static void _gtpv1_tun_recv_cb(short when, ogs_socket_t fd, void *data)
@@ -502,9 +511,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
     } else if (header_desc.type == OGS_GTPU_MSGTYPE_GPDU) {
         uint16_t eth_type = 0;
         struct ip *ip_h = NULL;
-#if !USE_UDS
         uint32_t *src_addr = NULL;
-#endif
         ogs_pfcp_object_t *pfcp_object = NULL;
         ogs_pfcp_sess_t *pfcp_sess = NULL;
         ogs_pfcp_pdr_t *pdr = NULL;
@@ -729,7 +736,6 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                  */
             }
             else if (ip_h->ip_v == 4 && sess->ipv4) {
-#if !USE_UDS
                 src_addr = (void *)&ip_h->ip_src.s_addr;
                 ogs_assert(src_addr);
 
@@ -746,12 +752,10 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
                     goto cleanup;
                 }
-#endif
                 subnet = sess->ipv4->subnet;
                 eth_type = ETHERTYPE_IP;
 
             } else if (ip_h->ip_v == 6 && sess->ipv6) {
-#if !USE_UDS
                 struct ip6_hdr *ip6_h = (struct ip6_hdr *)pkbuf->data;
                 ogs_assert(ip6_h);
                 src_addr = (void *)ip6_h->ip6_src.s6_addr;
@@ -817,7 +821,6 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
                     goto cleanup;
                 }
-#endif
                 subnet = sess->ipv6->subnet;
                 eth_type = ETHERTYPE_IPV6;
 
@@ -953,6 +956,10 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 /* No matching downlink PDR - fall through to TUN */
             }
 
+            /* UDS mirroring is additive: preserve the raw packet for the
+             * observer, then always continue through the stock TUN/TAP path. */
+            _uds_mirror_uplink(sess, pkbuf);
+
             if (dev->is_tap) {
                 ogs_assert(eth_type);
                 eth_type = htobe16(eth_type);
@@ -964,64 +971,8 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 memcpy(pkbuf->data, dev->mac_addr, ETHER_ADDR_LEN);
             }
 
-#if USE_UDS
-            /* --- MIRROR TO UDS --- */
-            if (uds_fd != INVALID_SOCKET) {
-                /*if ((ip_h->ip_v == 4 && pkbuf->len < 20) ||
-                    (ip_h->ip_v == 6 && pkbuf->len < 40)) {
-                    ogs_debug("[UDS-MIRROR] Skipping mirror: payload too small for IP header");
-                    goto cleanup;
-                }*/
-
-                struct upf_uds_hdr uds_hdr = {0};
-
-                /* uds_hdr.ip_version = ip_h->ip_v;
-                if (ip_h->ip_v == 4 && sess->ipv4) {
-                    memcpy(uds_hdr.ip_addr, sess->ipv4->addr, 4);
-                } else if (ip_h->ip_v == 6 && sess->ipv6) {
-                    memcpy(uds_hdr.ip_addr, sess->ipv6->addr, 16);
-                } else {
-                    ogs_error("[UDS-MIRROR] Cannot determine UE IP address for UDS mirroring");
-                    goto cleanup;
-                }
-                */
-                if (sess->ipv4) {
-                    uds_hdr.ip_version = 4;
-                    memcpy(uds_hdr.ip_addr, sess->ipv4->addr, 4);
-                } else {
-                    ogs_error("[UDS-MIRROR] Cannot determine UE IP address for UDS mirroring");
-                    goto cleanup;
-                }
-
-                struct iovec iov[2];
-                iov[0].iov_base = &uds_hdr;         /* Send header first */
-                iov[0].iov_len = sizeof(uds_hdr);
-                iov[1].iov_base = pkbuf->data;      /* Send raw packet second */
-                iov[1].iov_len = pkbuf->len;
-
-                struct msghdr msg = {0};
-                msg.msg_name = &tx_app_addr;
-                msg.msg_namelen = sizeof(tx_app_addr);
-                msg.msg_iov = iov;
-                msg.msg_iovlen = 2;
-
-                ogs_trace("[UDS-MIRROR] Sending IPv%d packet (%d bytes) to %s",
-                          ip_h->ip_v, pkbuf->len, tx_app_addr.sun_path);
-
-                /* Fire and forget. If external app isn't reading, it drops naturally */
-                ssize_t sent = sendmsg(uds_fd, &msg, MSG_DONTWAIT);
-                if (sent < 0) {
-                    /* Only log if it's a real error, not just a full buffer or missing socket */
-                    if (errno != EAGAIN && errno != ECONNREFUSED && errno != ENOENT) {
-                        ogs_debug("[UDS-MIRROR] sendmsg failed: %s (app might be down)", strerror(errno));
-                    }
-                }
-            }
-#else
-
             if (ogs_tun_write(dev->fd, pkbuf) != OGS_OK)
                 ogs_warn("ogs_tun_write() failed");
-#endif
 
         } else {
 
@@ -1154,46 +1105,57 @@ int upf_gtp_open(void)
 
     OGS_SETUP_GTPU_SERVER;
 
-#if USE_UDS
-    /* --- INIT UDS SERVER --- */
-    if (upf_self()->uds_rx_path && upf_self()->uds_tx_path) {
-        if (strlen(upf_self()->uds_rx_path) >= sizeof(tx_app_addr.sun_path) ||
-            strlen(upf_self()->uds_tx_path) >= sizeof(tx_app_addr.sun_path)) {
-            ogs_error("UDS socket paths exceed max UNIX socket path length (107 bytes)");
+    if (upf_self()->uds_enabled) {
+        struct sockaddr_un sun;
+
+        if (!upf_self()->uds_rx_path || !upf_self()->uds_tx_path) {
+            ogs_error("UDS is enabled but rx/tx paths are not configured");
             return OGS_ERROR;
         }
 
-        //Initialize the static destination address once
+        if (strlen(upf_self()->uds_rx_path) >= sizeof(tx_app_addr.sun_path) ||
+            strlen(upf_self()->uds_tx_path) >= sizeof(tx_app_addr.sun_path)) {
+            ogs_error("UDS socket path exceeds UNIX path capacity");
+            return OGS_ERROR;
+        }
+
         memset(&tx_app_addr, 0, sizeof(tx_app_addr));
         tx_app_addr.sun_family = AF_UNIX;
-        strncpy(tx_app_addr.sun_path, upf_self()->uds_tx_path, sizeof(tx_app_addr.sun_path)-1);
+        ogs_cpystrn(tx_app_addr.sun_path, upf_self()->uds_tx_path,
+                sizeof(tx_app_addr.sun_path));
 
         uds_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-        if (uds_fd != INVALID_SOCKET) {
-            ogs_nonblocking(uds_fd);
-            struct sockaddr_un sun;
-            memset(&sun, 0, sizeof(sun));
-            sun.sun_family = AF_UNIX;
-            strncpy(sun.sun_path, upf_self()->uds_rx_path, sizeof(sun.sun_path)-1);
-
-            unlink(upf_self()->uds_rx_path); /* Clean up orphaned socket */
-            if (bind(uds_fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
-                chmod(upf_self()->uds_rx_path, 0666); /* Allow external app to connect */
-                uds_poll = ogs_pollset_add(ogs_app()->pollset, OGS_POLLIN, uds_fd, _uds_recv_cb, NULL);
-                ogs_assert(uds_poll);
-                ogs_info("UDS Listening on %s (RX)", upf_self()->uds_rx_path);
-                ogs_info("UDS Mirroring to %s (TX)", upf_self()->uds_tx_path);
-            } else {
-                ogs_error("UDS bind() failed: %s", strerror(errno));
-                close(uds_fd);
-                uds_fd = INVALID_SOCKET;
-            }
+        if (uds_fd == INVALID_SOCKET) {
+            ogs_error("UDS socket() failed: %s", strerror(errno));
+            return OGS_ERROR;
         }
+
+        ogs_nonblocking(uds_fd);
+        memset(&sun, 0, sizeof(sun));
+        sun.sun_family = AF_UNIX;
+        ogs_cpystrn(sun.sun_path, upf_self()->uds_rx_path,
+                sizeof(sun.sun_path));
+
+        unlink(upf_self()->uds_rx_path);
+        if (bind(uds_fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
+            ogs_error("UDS bind() failed: %s", strerror(errno));
+            close(uds_fd);
+            uds_fd = INVALID_SOCKET;
+            return OGS_ERROR;
+        }
+        if (chmod(upf_self()->uds_rx_path, 0660) != 0)
+            ogs_warn("UDS chmod() failed: %s", strerror(errno));
+
+        uds_poll = ogs_pollset_add(ogs_app()->pollset,
+                OGS_POLLIN, uds_fd, _uds_recv_cb, NULL);
+        ogs_assert(uds_poll);
+        ogs_info("UDS raw-packet injection listening on %s",
+                upf_self()->uds_rx_path);
+        ogs_info("UDS uplink mirror destination is %s",
+                upf_self()->uds_tx_path);
     } else {
-        ogs_error("UDS paths not configured");
-        return OGS_ERROR;
+        ogs_info("UDS raw-packet channel disabled; TUN/TAP remains active");
     }
-#endif
 
     /* NOTE : tun device can be created via following command.
      *
@@ -1264,8 +1226,6 @@ void upf_gtp_close(void)
         ogs_closesocket(dev->fd);
     }
 
-#if USE_UDS
-    /* --- CLEANUP UDS SERVER --- */
     if (uds_poll) {
         ogs_pollset_remove(uds_poll);
         uds_poll = NULL;
@@ -1279,7 +1239,6 @@ void upf_gtp_close(void)
         ogs_info("[UDS] Server closed and %s unlinked",
                  upf_self()->uds_rx_path ? upf_self()->uds_rx_path : "socket");
     }
-#endif
 }
 
 static void upf_gtp_handle_multicast(ogs_pkbuf_t *recvbuf)

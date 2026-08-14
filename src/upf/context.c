@@ -168,12 +168,22 @@ int upf_context_parse_config(void)
                     while (ogs_yaml_iter_next(&uds_iter)) {
                         const char *uds_key = ogs_yaml_iter_key(&uds_iter);
                         ogs_assert(uds_key);
-                        if (!strcmp(uds_key, "rx")) {
+                        if (!strcmp(uds_key, "enabled")) {
+                            self.uds_enabled = ogs_yaml_iter_bool(&uds_iter);
+                        } else if (!strcmp(uds_key, "rx")) {
                             const char *v = ogs_yaml_iter_value(&uds_iter);
-                            if (v) self.uds_rx_path = ogs_strdup(v);
+                            if (v) {
+                                if (self.uds_rx_path)
+                                    ogs_free(self.uds_rx_path);
+                                self.uds_rx_path = ogs_strdup(v);
+                            }
                         } else if (!strcmp(uds_key, "tx")) {
                             const char *v = ogs_yaml_iter_value(&uds_iter);
-                            if (v) self.uds_tx_path = ogs_strdup(v);
+                            if (v) {
+                                if (self.uds_tx_path)
+                                    ogs_free(self.uds_tx_path);
+                                self.uds_tx_path = ogs_strdup(v);
+                            }
                         } else {
                             ogs_warn("unknown key `%s` in upf.uds", uds_key);
                         }
